@@ -41,6 +41,7 @@ function toOrder(r) {
   return {
     _id: String(r.id), id: r.id, user: r.user_id,
     items: r.items, total: Number(r.total), status: r.status,
+    delivery: r.delivery || null,
     createdAt: r.created_at,
   };
 }
@@ -182,9 +183,20 @@ app.post('/api/orders', protect, async (req, res) => {
       items.push({ product: p.rows[0].id, productId: p.rows[0].id, name: p.rows[0].name, price: Number(p.rows[0].price), quantity });
     }
     const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+    // Delivery details (Pakistan only) — required by the checkout form.
+    const d = req.body.delivery || {};
+    const delivery = {
+      name: String(d.name || '').trim().slice(0, 100),
+      phone: String(d.phone || '').trim().slice(0, 30),
+      address: String(d.address || '').trim().slice(0, 300),
+      city: String(d.city || '').trim().slice(0, 80),
+      province: String(d.province || '').trim().slice(0, 80),
+    };
+    if (!delivery.name || !delivery.phone || !delivery.address || !delivery.city || !delivery.province)
+      return res.status(400).json({ message: 'Full name, phone, address, city and province are required for delivery.' });
     const r = await q(
-      "INSERT INTO orders(user_id,items,total,status) VALUES($1,$2,$3,'placed') RETURNING *",
-      [req.user.id, JSON.stringify(items), total]
+      "INSERT INTO orders(user_id,items,total,status,delivery) VALUES($1,$2,$3,'placed',$4) RETURNING *",
+      [req.user.id, JSON.stringify(items), total, JSON.stringify(delivery)]
     );
     res.status(201).json(toOrder(r.rows[0]));
   } catch (e) { return dbUnavailable(res, e); }
