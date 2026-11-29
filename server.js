@@ -17,6 +17,7 @@ const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const nodemailer = require('nodemailer');
 const path = require('path');
 const { q, dbReady, ensureDb, getLastDbError } = require('./lib/db');
 
@@ -42,8 +43,65 @@ function toOrder(r) {
     _id: String(r.id), id: r.id, user: r.user_id,
     items: r.items, total: Number(r.total), status: r.status,
     delivery: r.delivery || null,
+    customerName: r.customer_name || '',
+    customerEmail: r.customer_email || '',
     createdAt: r.created_at,
   };
+}
+
+// --- New-order email to the store owner (Gmail SMTP via nodemailer).
+// Configured ONLY by env vars (see .env.example): SMTP_USER,
+// SMTP_PASS (a Gmail *app password*, not the account password) and
+// ADMIN_EMAIL (defaults to ubaidworkzone26@gmail.com).
+// Email must NEVER break an order: any failure is logged and the
+// order still returns 201. The send is awaited (with short timeouts)
+// so a Vercel serverless function does not freeze before sending.
+async function sendOrderEmail(order, customer) {
+  const smtpUser = process.env.SMTP_USER || '';
+  const smtpPass = process.env.SMTP_PASS || '';
+  if (!smtpUser || !smtpPass) {
+    console.warn('[email] SMTP not configured (SMTP_USER/SMTP_PASS missing) — order email skipped for order #' + order.id);
+    return false;
+  }
+  try {
+    const transporter = nodemailer.createTransport({
+      host: 'smtp.gmail.com', port: 587, secure: false,
+      auth: { user: smtpUser, pass: smtpPass },
+      connectionTimeout: 8000, greetingTimeout: 5000, socketTimeout: 10000,
+    });
+    const adminEmail = process.env.ADMIN_EMAIL || 'ubaidworkzone26@gmail.com';
+    const d = order.delivery || {};
+    const items = (order.items || []).map(i => `- ${i.name || i.productId} x ${i.quantity} — PKR ${Number(i.price || 0) * Number(i.quantity || 0)}`).join('\n');
+    const text = [
+      'New order on Emberly Vape!',
+      '',
+      `Order #${order.id} — ${new Date(order.createdAt || Date.now()).toLocaleString('en-PK')}`,
+      `Status: ${order.status}`,
+      `Customer: ${customer.name || ''} (${customer.email || ''})`,
+      '',
+      'Items:',
+      items,
+      '',
+      `Total: PKR ${Number(order.total).toLocaleString('en-PK')} — Cash on Delivery`,
+      '',
+      'Delivery:',
+      `Name: ${d.name || ''}`,
+      `Phone: ${d.phone || ''}`,
+      `Address: ${d.address || ''}`,
+      `City: ${d.city || ''}, Province: ${d.province || ''}`,
+    ].join('\n');
+    await transporter.sendMail({
+      from: `"Emberly Vape" <${smtpUser}>`,
+      to: adminEmail,
+      subject: `New order #${order.id} — PKR ${Number(order.total).toLocaleString('en-PK')} (COD)`,
+      text,
+    });
+    console.log('[email] New-order email sent to ' + adminEmail + ' for order #' + order.id);
+    return true;
+  } catch (e) {
+    console.warn('[email] Failed to send new-order email for order #' + order.id + ': ' + String((e && e.message) || e).slice(0, 200));
+    return false;
+  }
 }
 function publicUser(u) {
   return { id: u.id, name: u.name, email: u.email, role: u.role };
@@ -198,7 +256,10 @@ app.post('/api/orders', protect, async (req, res) => {
       "INSERT INTO orders(user_id,items,total,status,delivery) VALUES($1,$2,$3,'placed',$4) RETURNING *",
       [req.user.id, JSON.stringify(items), total, JSON.stringify(delivery)]
     );
-    res.status(201).json(toOrder(r.rows[0]));
+    const order = toOrder(r.rows[0]);
+    // Email the owner about the new order — never breaks the order.
+    await sendOrderEmail(order, { name: req.user.name, email: req.user.email });
+    res.status(201).json(order);
   } catch (e) { return dbUnavailable(res, e); }
 });
 
@@ -211,7 +272,7 @@ app.get('/api/orders/mine', protect, async (req, res) => {
 
 app.get('/api/orders', protect, adminOnly, async (req, res) => {
   try {
-    const r = await q('SELECT * FROM orders ORDER BY created_at DESC LIMIT 100');
+    const r = await q('SELECT o.*, u.name AS customer_name, u.email AS customer_email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.created_at DESC LIMIT 100');
     res.json(r.rows.map(toOrder));
   } catch (e) { return dbUnavailable(res, e); }
 });
